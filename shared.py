@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 import numpy as np
 from pathlib import Path
 from typing import Literal, get_args
@@ -7,6 +8,22 @@ DATA_DIR = Path("data")
 INPUT_DIR = DATA_DIR / "lgps" / "train.parquet"
 
 OptimizerName = Literal["AdamW", "Adam", "SGD", "RMSprop", "Adagrad", "Hybrid"]
+
+
+def require_torchtpu():
+    import torch
+
+    try:
+        importlib.import_module('torch_tpu')
+    except ImportError as exc:
+        raise RuntimeError('TPU execution requires torch_tpu installed on a supported TPU host') from exc
+    return torch.tpu
+
+
+def prepare_tpu_workers(world_size):
+    tpu = require_torchtpu()
+    if world_size > 1:
+        tpu.distributed.set_tpu_launch_env(nnodes=1, nproc_per_node=world_size)
 
 
 def build_optimizers(model, config, device, *, adamw_modules=()):
@@ -161,7 +178,6 @@ class BatchDevice:
 
 
 def quaternion_to_rocket_league_euler(quaternion_xyzw):
-    """Convert game xyzw quaternions to Rocket League pitch/yaw/roll radians."""
     quaternion = np.asarray(quaternion_xyzw)
     x, y, z, w = np.moveaxis(quaternion, -1, 0)
     sin_roll = 2.0 * (w * x + y * z)

@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from shared import build_optimizers
+from shared import build_optimizers, prepare_tpu_workers, require_torchtpu
 from .config import LGPSRuntimeConfig, OUTPUT_DIR
 from .targets import collapse_probabilities
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -42,7 +42,10 @@ class DistributedContext:
             self.runtime_config.device == "auto" and not torch.cuda.is_available()
         )
 
-        if wants_cpu:
+        if self.runtime_config.device == 'tpu':
+            require_torchtpu()
+            self.device = torch.device('tpu')
+        elif wants_cpu:
             self.device = torch.device("cpu")
         else:
             if not torch.cuda.is_available():
@@ -57,7 +60,10 @@ class DistributedContext:
             self.device = torch.device("cuda", self.local_rank if self.is_distributed else 0)
 
         if self.is_distributed and not dist.is_initialized():
-            backend = self.runtime_config.ddp_backend if self.device.type == "cuda" else "gloo"
+            if self.device.type == 'tpu':
+                backend = 'cpu:gloo,tpu:tpu_dist'
+            else:
+                backend = self.runtime_config.ddp_backend if self.device.type == "cuda" else "gloo"
             dist.init_process_group(backend=backend, init_method="env://")
 
     @property
@@ -126,10 +132,11 @@ class LGPSTrainingMetrics:
         self.targets_per_team = targets_per_team
         self.horizon_seconds = horizon_seconds
         self.two_way_prediction = bool(two_way_prediction)
-        self.loss = torch.zeros((), device=device, dtype=torch.float64)
-        self.primary_loss = torch.zeros((), device=device, dtype=torch.float64)
-        self.brier = torch.zeros((), device=device, dtype=torch.float64)
-        self.examples = torch.zeros((), device=device, dtype=torch.float64)
+        dtype = torch.float32 if torch.device(device).type == 'tpu' else torch.float64
+        self.loss = torch.zeros((), device=device, dtype=dtype)
+        self.primary_loss = torch.zeros((), device=device, dtype=dtype)
+        self.brier = torch.zeros((), device=device, dtype=dtype)
+        self.examples = torch.zeros((), device=device, dtype=dtype)
 
     @torch.no_grad()
     def update(self, loss, logits, targets, primary_loss=None):
@@ -138,10 +145,10 @@ class LGPSTrainingMetrics:
             self.two_way_prediction,
         )
         count = targets.shape[0]
-        self.loss += loss.detach().double() * count
-        self.primary_loss += (loss if primary_loss is None else primary_loss).detach().double() * count
+        self.loss += loss.detach().to(self.loss.dtype) * count
+        self.primary_loss += (loss if primary_loss is None else primary_loss).detach().to(self.loss.dtype) * count
         target_probability = probabilities.gather(1, targets[:, None]).squeeze(1)
-        self.brier += (probabilities.square().sum(dim=-1) - 2 * target_probability + 1).sum().double()
+        self.brier += (probabilities.square().sum(dim=-1) - 2 * target_probability + 1).sum().to(self.brier.dtype)
         self.examples += count
 
     def compute(self):
@@ -263,7 +270,12 @@ class LGPSTrainer:
         ]
 
         # Select the autocast format from the visible CUDA device capability.
-        if self.runtime_config.amp_policy == "auto" and self.device.type == "cuda":
+        if self.device.type == 'tpu':
+            policy = self.runtime_config.amp_policy
+            if policy not in ('auto', 'bfloat16', 'float32'):
+                raise ValueError("TPU amp_policy must be 'auto', 'bfloat16', or 'float32'")
+            self.autocast_dtype = torch.float32 if policy == 'float32' else torch.bfloat16
+        elif self.runtime_config.amp_policy == "auto" and self.device.type == "cuda":
             capability = torch.cuda.get_device_capability(self.device)
             self.autocast_dtype = (
                 torch.bfloat16
@@ -275,7 +287,7 @@ class LGPSTrainer:
         else:
             self.autocast_dtype = getattr(torch, self.runtime_config.amp_policy)
 
-        self.amp_enabled = self.device.type == "cuda" and self.autocast_dtype in {torch.float16, torch.bfloat16}
+        self.amp_enabled = self.device.type in ('cuda', 'tpu') and self.autocast_dtype in {torch.float16, torch.bfloat16}
 
         # FP16 needs gradient scaling; BF16 does not.
         self.scaler = torch.amp.GradScaler(
@@ -364,7 +376,8 @@ class LGPSTrainer:
             group_data_wait = time.perf_counter() - group_start
 
             if self.context.is_distributed:
-                wait_tensor = torch.tensor(group_data_wait, device=self.device, dtype=torch.float64)
+                dtype = torch.float32 if self.device.type == 'tpu' else torch.float64
+                wait_tensor = torch.tensor(group_data_wait, device=self.device, dtype=dtype)
                 dist.all_reduce(wait_tensor, op=dist.ReduceOp.MAX)
                 group_data_wait = float(wait_tensor.item())
 
@@ -634,6 +647,8 @@ class LGPSTrainer:
 
         if self.device.type == "cuda":
             state["torch_cuda"] = torch.cuda.get_rng_state(self.device)
+        elif self.device.type == 'tpu':
+            state['torch_tpu'] = torch.accelerator.random.get_rng_state(self.device)
 
         return state
 
@@ -644,6 +659,8 @@ class LGPSTrainer:
 
         if self.device.type == "cuda" and "torch_cuda" in state:
             torch.cuda.set_rng_state(state["torch_cuda"], self.device)
+        elif self.device.type == 'tpu' and 'torch_tpu' in state:
+            torch.tpu.set_rng_state(state['torch_tpu'], device=self.device)
 
     def _restore_resume_state(self):
         state = self.resume_state
@@ -936,7 +953,8 @@ def prepare_model(model_config, train_config, runtime_config, context):
     model = create_model(model_config, train_config).to(context.device)
 
     if runtime_config.compile_mode is not None:
-        model = torch.compile(model, mode=runtime_config.compile_mode, dynamic=False)
+        compile_options = {'backend': 'tpu'} if context.device.type == 'tpu' else {}
+        model = torch.compile(model, mode=runtime_config.compile_mode, dynamic=False, **compile_options)
 
     if context.is_distributed:
         ddp_kwargs = {
@@ -994,7 +1012,8 @@ def ddp_worker(rank, world_size, model_config, train_config, runtime_config, mas
     torch.set_num_threads(1)
     context = DistributedContext(rank, world_size, runtime_config)
     current_device = (
-        torch.cuda.current_device() if context.device.type == "cuda" else "cpu"
+        torch.cuda.current_device() if context.device.type == 'cuda'
+        else torch.accelerator.current_device_index() if context.device.type == 'tpu' else 'cpu'
     )
     print(
         f"Runtime: rank={context.rank} local_rank={context.local_rank} "
@@ -1032,8 +1051,10 @@ def train_lgps(model_config, train_config, runtime_config):
     if runtime_config.world_size < 1:
         raise ValueError("world_size must be positive")
 
-    if runtime_config.device not in {"cpu", "cuda", "auto"}:
-        raise ValueError("device must be 'cpu', 'cuda', or 'auto'")
+    if runtime_config.device not in {"cpu", "cuda", "auto", "tpu"}:
+        raise ValueError("device must be 'cpu', 'cuda', 'auto', or 'tpu'")
+    if runtime_config.device == 'tpu':
+        prepare_tpu_workers(runtime_config.world_size)
 
     available_gpus = torch.cuda.device_count()
     uses_cuda = runtime_config.device == "cuda" or (

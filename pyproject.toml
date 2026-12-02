@@ -10,9 +10,15 @@ readme = "README.md"
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+tpu = []
+
 [tool.setuptools]
-packages = ["lgps", "xg"]
-py-modules = ["shared"]
+packages = ["lgps", "reference_environment", "xg"]
+py-modules = ["calculate_rlni", "shared"]
+
+[tool.setuptools.package-data]
+reference_environment = ["collision_meshes/soccar/*.cmf"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

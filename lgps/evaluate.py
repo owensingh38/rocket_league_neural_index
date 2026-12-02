@@ -231,30 +231,31 @@ class LGPSClassificationMetrics:
         self.two_way_prediction = bool(two_way_prediction)
 
         # Keep metric sums rather than storing every prediction for the epoch.
+        dtype = torch.float32 if torch.device(device).type == 'tpu' else torch.float64
         self.loss_sum = torch.zeros(
             (),
             device=device,
-            dtype=torch.float64,
+            dtype=dtype,
         )
         self.correct = torch.zeros(
             (),
             device=device,
-            dtype=torch.float64,
+            dtype=dtype,
         )
         self.collapsed_loss_sum = torch.zeros(
             (),
             device=device,
-            dtype=torch.float64,
+            dtype=dtype,
         )
         self.brier_sum = torch.zeros(
             (),
             device=device,
-            dtype=torch.float64,
+            dtype=dtype,
         )
         self.count = torch.zeros(
             (),
             device=device,
-            dtype=torch.float64,
+            dtype=dtype,
         )
         self.probabilities = []
         self.targets = []
@@ -268,17 +269,17 @@ class LGPSClassificationMetrics:
         n = targets.shape[0]
 
         # Report the same joint soft temporal CE optimized by training.
-        self.loss_sum += loss.detach().double() * n
+        self.loss_sum += loss.detach().to(self.loss_sum.dtype) * n
 
         self.correct += (
             probabilities.argmax(dim=-1) == targets
-        ).sum().double()
+        ).sum().to(self.correct.dtype)
 
         self.collapsed_loss_sum += F.nll_loss(
             probabilities.clamp_min(torch.finfo(probabilities.dtype).tiny).log(),
             targets,
             reduction="sum",
-        ).double()
+        ).to(self.collapsed_loss_sum.dtype)
 
         # For a one-hot target, ||p - y||^2 = ||p||^2 - 2 p_y + 1.
         target_probability = probabilities.gather(
@@ -289,7 +290,7 @@ class LGPSClassificationMetrics:
             probabilities.square().sum(dim=-1)
             - 2.0 * target_probability
             + 1.0
-        ).sum().double()
+        ).sum().to(self.brier_sum.dtype)
 
         self.count += n
 

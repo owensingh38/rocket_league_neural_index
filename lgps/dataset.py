@@ -256,7 +256,6 @@ def numeric(frame, column, default=0.0):
 
 
 def first_event_rows(event_ids):
-    """Vectorized equivalent of retaining the first row for each event id."""
     event_ids = np.asarray(event_ids)
     valid_rows = np.flatnonzero(event_ids != '')
 
@@ -268,7 +267,6 @@ def first_event_rows(event_ids):
 
 
 def _init_replay_loader_worker(_worker_id):
-    """Avoid nested CPU thread pools inside each PyTorch loader process."""
     torch.set_num_threads(1)
 
     try:
@@ -652,6 +650,7 @@ def prepare_replay(
     target_sample_rate=TARGET_SAMPLE_RATE,
     inference=False,
     include_replay_date=False,
+    keep_all_active=False,
 ):
     # Compile one replay with exact targets, dynamic roster mapping, and valid strength states.
     if not np.isfinite(target_sample_rate) or target_sample_rate <= 0 or target_sample_rate > SOURCE_HZ:
@@ -727,14 +726,18 @@ def prepare_replay(
         pl.Series('_goal_row', goal_row),
     ])
     active = frame['frame_is_active'].cast(pl.Boolean, strict=False).fill_null(False).to_numpy()
-    keep = active & valid_strength & ~goal_row
+    keep = active if keep_all_active else active & valid_strength & ~goal_row
     eligible_rows = np.flatnonzero(keep)
     last_eligible = np.full(first_goal.shape, -1, dtype=np.int64)
     np.maximum.at(last_eligible, stint_group[eligible_rows], eligible_rows)
     anchors = np.where(first_goal < frame.height, first_goal - 1, last_eligible)
     sample = np.zeros(frame.height, dtype=bool)
 
-    if eligible_rows.size:
+    if keep_all_active:
+        if not inference:
+            raise ValueError('keep_all_active requires inference')
+        sample = active
+    elif eligible_rows.size:
         frame_offsets = frame_numbers[anchors[stint_group[eligible_rows]]] - frame_numbers[eligible_rows]
         nearest_sample_tick = np.rint(frame_offsets * target_sample_rate / SOURCE_HZ)
         sampled_frame_offsets = np.rint(

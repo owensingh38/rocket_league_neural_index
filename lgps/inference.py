@@ -19,6 +19,7 @@ from shared import (
     SMALL_BOOST_COLUMNS,
     INPUT_DIR as LGPS_INPUT_DIR,
     normalize_model_entities,
+    require_torchtpu,
 )
 from .targets import output_count
 from .config import DEFAULT_MODEL_CONFIG, OUTPUT_DIR as LGPS_OUTPUT_DIR
@@ -204,7 +205,8 @@ def _model_inputs(frame: pl.DataFrame, names: tuple[str, ...], model_entities=No
     return values
 
 
-def _prepare_if_needed(frame: pl.DataFrame, sample_rate: float = 10.0) -> pl.DataFrame:
+def _prepare_if_needed(frame: pl.DataFrame, sample_rate: float = 10.0, *,
+                       keep_all_active: bool = False) -> pl.DataFrame:
     if frame.is_empty():
         return frame
 
@@ -215,7 +217,7 @@ def _prepare_if_needed(frame: pl.DataFrame, sample_rate: float = 10.0) -> pl.Dat
 
     if raw_markers.issubset(frame.columns):
         if 'replay_id' in frame.columns and frame['replay_id'].n_unique() > 1:
-            return pl.concat([_prepare_if_needed(group, sample_rate)
+            return pl.concat([_prepare_if_needed(group, sample_rate, keep_all_active=keep_all_active)
                               for group in frame.partition_by('replay_id', maintain_order=True)],
                              how='vertical_relaxed')
 
@@ -241,7 +243,8 @@ def _prepare_if_needed(frame: pl.DataFrame, sample_rate: float = 10.0) -> pl.Dat
 
         from .dataset import prepare_replay
 
-        return prepare_replay(frame, inference=True, target_sample_rate=sample_rate)
+        return prepare_replay(frame, inference=True, target_sample_rate=sample_rate,
+                              keep_all_active=keep_all_active)
 
     context_ready = all(feature in frame.columns for feature in CONTEXT_FEATURES)
     players_ready = all(
@@ -315,6 +318,8 @@ def _probabilities(logits: np.ndarray, targets_per_team: int | None = None,
 
 
 def load_native_lgps_model(model_path, device):
+    if str(device).split(':', 1)[0] == 'tpu':
+        require_torchtpu()
     from .model import (
         LGPSTransformer, lgps_checkpoint_config, load_lgps_checkpoint, load_lgps_weights,
     )
@@ -343,7 +348,6 @@ def _native_lgps_logits(model, tensors, start, end, precision):
 
 
 def predict_lgps_probabilities(frame, model, *, batch_size=512):
-    """Score prepared replay frames with a loaded native LGPS model."""
     import torch
 
     if batch_size < 1:
@@ -365,10 +369,6 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
                threads: int | None = None, device: str = "cpu",
                precision: str = "fp32", sample_rate: float | None = None,
                fix_context: bool = False) -> list[Path]:
-    """Write scored replay files using the model's cadence.
-
-    ``sample_rate`` supplies the cadence for legacy exports without metadata.
-    """
     path = Path(path)
     path = path.expanduser().resolve()
     model_path = Path(model_path).expanduser().resolve()
@@ -399,8 +399,8 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
         if device == 'cuda' and not torch.cuda.is_available():
             raise RuntimeError('CUDA is not available')
 
-        if device not in ('cpu', 'cuda'):
-            raise ValueError('Native LGPS device must be cpu or cuda')
+        if device not in ('cpu', 'cuda', 'tpu'):
+            raise ValueError('Native LGPS device must be cpu, cuda, or tpu')
 
         if precision == 'fp16' and device != 'cuda':
             raise ValueError('fp16 inference requires CUDA')

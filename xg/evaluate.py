@@ -118,7 +118,6 @@ def write_evaluation(
 
 
 def evaluate_predictions(labels: np.ndarray, predictions: np.ndarray) -> dict[str, float]:
-    """Return the held-out binary classification metrics used by xG reports."""
     return {
         'test_log_loss': float(log_loss(labels, predictions, labels=[0, 1])),
         'test_brier': float(brier_score_loss(labels, predictions)),
@@ -136,7 +135,6 @@ def evaluate_xg_model(
     feature_columns: Sequence[str],
     shap_matrix: np.ndarray,
 ) -> dict[str, float]:
-    """Generate held-out predictions, metrics, and evaluation plots for xG."""
     predictions = model.predict_proba(test_matrix)[:, 1]
     write_evaluation(
         output, segment, model, feature_columns, shap_matrix, test_labels, predictions,

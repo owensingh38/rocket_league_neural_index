@@ -207,6 +207,14 @@ probabilities = collapse_probabilities(logits.softmax(-1), model_config.targets_
 
 ![LGPS Architectural Summary](visualizations/lgps/lgps_architectural_summary_418EC78F4B71E4962A5B7594CDE40728_5645.png)
 
+### RLNI Calculation
+
+After applying the LGPS model to all frames in a replay, we obtain RLNI values per-frame by using a "reference player", which is any agent which demonstrates its decision making in a particular observed frame-state in place for any one of the players in the match.  Utilizing the reference player as a counterfactual generates a reference state that, when compared to the actual state, produces an individual estimate for the player which is held-out in that frame.
+
+The current reference player is [Ripple v1.1](https://github.com/Rolv-Arild/Ripple-RLBot), developed by Rolv.  Ripple v1.1 is a "machine learning bot that combines behavioral cloning from 37,000 hours of SSL and RLCS replays, and over 170 in-game years (180B steps) of reinforcement learning against itself to become better."
+
+Ripple can be substituted for any bot, but this would change the raw values based on the playing capabilities of the bot which is replacing Ripple.  Additionally, we could train some sort of generative model to estimate player controller actions or trajectories, which could also provide reference actions necessary for RLNI.
+
 ## [Expected Goals](https://www.kaggle.com/models/owensingh38/rl-expected-goals)
 
 Given information of a frame in which a player initiates a shot attempt (based on in-game shot recording), can we estimate the likelihood the shot attempt will eventually score?
